@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>camera-feel-2d — 八级镜头特征曲线</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; padding: 26px 28px 20px;
+    background: #0d1117; color: #c9d1d9;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  header { display: flex; align-items: baseline; gap: 14px; }
+  h1 { font-size: 19px; margin: 0; font-weight: 600; }
+  .sub { font-size: 12px; color: #6e7681; }
+  .legend { margin-left: auto; display: flex; gap: 16px; font-size: 11.5px; color: #8b949e; }
+  .legend i { display: inline-block; width: 20px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 13px; margin-top: 14px; }
+  .cell { background: #11161d; border: 1px solid #21262d; border-radius: 10px; overflow: hidden; }
+  .cell canvas { display: block; width: 100%; height: auto; }
+  .cap { padding: 7px 11px 9px; }
+  .cap b { display: block; font-size: 12.5px; color: #e6edf3; font-weight: 600; }
+  .cap span { font-size: 10.5px; color: #7d8590; }
+  .lv { color: #58a6ff; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>同一段玩家运动，八种跟随策略的「镜头滞后」特征</h1>
+  <div class="sub">纵轴 = 镜头位置 − 玩家位置（世界单位），横轴 = 时间</div>
+  <div class="legend">
+    <span><i style="background:#58a6ff"></i>水平滞后 X</span>
+    <span><i style="background:#bc8cff"></i>垂直滞后 Y</span>
+    <span><i style="background:#3d444d"></i>玩家速度</span>
+  </div>
+</header>
+<div class="grid" id="grid"></div>
+
+<script>
+const LEVELS = [
+  { lv: 1, name: "死锁跟随",   desc: "Lock：零滞后，与玩家完全重合", mode: "lock" },
+  { lv: 2, name: "平滑缓动",   desc: "Exponential：滞后随速度出现、随停止归零", mode: "exp" },
+  { lv: 3, name: "中心死区",   desc: "DeadZone：小位移不跟，出框才推，形成平台", mode: "dz" },
+  { lv: 4, name: "逐房间切镜", desc: "Rooms：滞后线性累积，过门瞬间阶跃", mode: "room" },
+  { lv: 5, name: "视野前瞻",   desc: "LookAhead：镜头领先于玩家（负滞后）", mode: "look" },
+  { lv: 6, name: "重点引力",   desc: "POI：朝向目标点的非线性拉偏", mode: "poi" },
+  { lv: 7, name: "瞄准偏移",   desc: "Aim：恒定偏置 + 死区斜坡，权重 < 1", mode: "aim" },
+  { lv: 8, name: "双目标同框", desc: "Dual：锁定后重心移向中点，同时拉远", mode: "dual" },
+];
+
+const W = 372, H = 176, PADL = 30, PADR = 12, PADT = 12, PADB = 20;
+const DT = 1 / 60, T = 4.2;
+const OMAX = 4;          // offset range ±4 world units
+
+// ---- identical player motion across every panel --------------------------
+const player = [];
+{
+  let x = 0, y = 0, py = 0;
+  for (let t = 0; t < T; t += DT) {
+    let v = 0;
+    if (t < 1.6) v = 3.4;           // walk
+    else if (t < 2.3) v = 0;        // hard stop
+    else if (t < 2.9) v = 11;       // dash
+    else v = 0;                     // land
+
+    x += v * DT;
+    // one jump while walking
+    const jt = (t - 1.0) / 0.5;
+    py = (t > 1.0 && t < 1.5) ? Math.sin(jt * Math.PI) * 1.1 : 0;
+    y = py;
+    player.push({ t, x, y, v });
+  }
+}
+
+const alpha = (h) => 1 - Math.pow(2, -DT / h);
+
+// ---- simulate each strategy, return per-frame lag ------------------------
+function simulate(mode) {
+  const out = [];
+  let cx = 0, cy = 0, offX = 0, offY = 0;
+  const a = alpha(0.10), aOff = alpha(0.30);
+  let locked = false;
+
+  for (const p of player) {
+    let tx = p.x, ty = p.y;
+
+    if (mode === "look") {
+      const lead = Math.max(-2.4, Math.min(2.4, p.v * 0.20));
+      offX += (lead - offX) * aOff;
+      tx += offX;
+    }
+    if (mode === "poi") {
+      const coin = { x: 6.2, y: 2.6 };
+      const dx = coin.x - p.x, dy = coin.y - p.y;
+      const d = Math.hypot(dx, dy), R = 4.5;
+      const pull = d < R ? (1 - d / R) * 2.4 : 0;
+      const k = pull / (d || 1);
+      offX += (dx * k - offX) * aOff;
+      offY += (dy * k - offY) * aOff;
+      tx += offX; ty += offY;
+    }
+    if (mode === "aim") {
+      const aim = { x: p.x + 4.5, y: p.y + 1.3 };
+      const dx = aim.x - p.x, dy = aim.y - p.y;
+      const d = Math.hypot(dx, dy);
+      const ramp = Math.max(0, Math.min(1, (d - 0.9) / (3.0 - 0.9)));
+      const k = 0.55 * ramp;
+      offX += (dx * k - offX) * aOff;
+      offY += (dy * k - offY) * aOff;
+      tx += offX; ty += offY;
+    }
+    if (mode === "dual") {
+      const enemy = { x: 9.4, y: -0.4 };
+      if (!locked && p.x > 2.4) locked = true;
+      if (locked) {
+        tx = p.x + (enemy.x - p.x) * 0.35;
+        ty = p.y + (enemy.y - p.y) * 0.35;
+      }
+    }
+
+    if (mode === "room") {
+      const door = 5.0;
+      tx = p.x < door ? 1.6 : 9.0;
+      ty = 0.4;
+      out.push({ t: p.t, dx: tx - p.x, dy: ty - p.y, v: p.v, cut: p.x >= door && (p.x - p.v * DT) < door });
+      continue;
+    }
+
+    if (mode === "lock") { cx = tx; cy = ty; }
+    else if (mode === "dz") {
+      const hw = 1.35, hh = 0.95;
+      const ddx = tx - cx, ddy = ty - cy;
+      if (ddx > hw) cx += ddx - hw; else if (ddx < -hw) cx += ddx + hw;
+      if (ddy > hh) cy += ddy - hh; else if (ddy < -hh) cy += ddy + hh;
+    } else {
+      cx += (tx - cx) * a;
+      cy += (ty - cy) * a;
+    }
+    out.push({ t: p.t, dx: cx - p.x, dy: cy - p.y, v: p.v });
+  }
+  return out;
+}
+
+const px = (t) => PADL + (t / T) * (W - PADL - PADR);
+const py = (o) => PADT + (1 - (o + OMAX) / (OMAX * 2)) * (H - PADT - PADB);
+
+function drawPanel(canvas, L) {
+  const dpr = 2;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.fillStyle = "#0b0f14";
+  ctx.fillRect(0, 0, W, H);
+
+  // velocity backdrop (normalised 0..11 → 0..1 of the plot height)
+  ctx.fillStyle = "rgba(61,68,77,.55)";
+  ctx.beginPath();
+  ctx.moveTo(px(0), py(-OMAX));
+  for (const p of player) ctx.lineTo(px(p.t), py(-OMAX + (p.v / 11) * OMAX * 1.6));
+  ctx.lineTo(px(T), py(-OMAX));
+  ctx.closePath();
+  ctx.fill();
+
+  const sim = simulate(L.mode);
+
+  // dead-zone band for lv3: the zone the camera does NOT react inside
+  if (L.mode === "dz") {
+    ctx.fillStyle = "rgba(63,185,80,.10)";
+    ctx.fillRect(px(0), py(1.35), px(T) - px(0), py(-1.35) - py(1.35));
+    ctx.strokeStyle = "rgba(63,185,80,.45)";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(px(0), py(1.35)); ctx.lineTo(px(T), py(1.35)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(px(0), py(-1.35)); ctx.lineTo(px(T), py(-1.35)); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // grid + zero line
+  ctx.strokeStyle = "#1b222b";
+  ctx.lineWidth = 1;
+  for (const o of [-2, 2]) {
+    ctx.beginPath(); ctx.moveTo(px(0), py(o)); ctx.lineTo(px(T), py(o)); ctx.stroke();
+  }
+  ctx.strokeStyle = "#39414d";
+  ctx.beginPath(); ctx.moveTo(px(0), py(0)); ctx.lineTo(px(T), py(0)); ctx.stroke();
+  ctx.fillStyle = "#6e7681";
+  ctx.font = "9px system-ui, sans-serif";
+  ctx.fillText("0", 16, py(0) + 3);
+  ctx.fillText("+2", 10, py(2) + 3);
+  ctx.fillText("−2", 10, py(-2) + 3);
+  ctx.fillText("+4", 10, py(4) + 3);
+  ctx.fillText("−4", 10, py(-4) + 3);
+
+  // curves
+  const stroke = (key, color, width, dash) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dash || []);
+    ctx.beginPath();
+    sim.forEach((s, i) => i ? ctx.lineTo(px(s.t), py(s[key])) : ctx.moveTo(px(s.t), py(s[key])));
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  stroke("dy", "rgba(188,140,255,.55)", 1.2, [3, 3]);
+  stroke("dx", L.mode === "lock" ? "rgba(88,166,255,.5)" : "#58a6ff", L.mode === "lock" ? 1.4 : 2);
+
+  // the room cut: vertical marker
+  const cut = sim.find((s) => s.cut);
+  if (cut) {
+    ctx.strokeStyle = "rgba(240,136,62,.7)";
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(px(cut.t), py(OMAX)); ctx.lineTo(px(cut.t), py(-OMAX)); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(240,136,62,.85)";
+    ctx.fillText("硬切", px(cut.t) + 4, PADT + 9);
+  }
+
+  // end marker
+  const last = sim[sim.length - 1];
+  ctx.fillStyle = "#58a6ff";
+  ctx.beginPath(); ctx.arc(px(last.t), py(last.dx), 3, 0, 7); ctx.fill();
+}
+
+const grid = document.getElementById("grid");
+for (const L of LEVELS) {
+  const cell = document.createElement("div");
+  cell.className = "cell";
+  const cv = document.createElement("canvas");
+  const cap = document.createElement("div");
+  cap.className = "cap";
+  cap.innerHTML = `<b><span class="lv">Lv.${L.lv}</span> ${L.name}</b><span>${L.desc}</span>`;
+  cell.appendChild(cv); cell.appendChild(cap);
+  grid.appendChild(cell);
+  drawPanel(cv, L);
+}
+</script>
+</body>
+</html>
