@@ -33,3 +33,7 @@ Thumbs.db
 
 # Docs build
 site/
+
+# local GitHub device-flow credentials (never commit)
+.gh-token
+.gh-device.json
